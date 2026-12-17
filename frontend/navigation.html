@@ -1,0 +1,723 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="UTF-8">
+<title>MTA Route Planner</title>
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"/>
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<style>
+body{font-family:Arial;padding:20px}
+input{margin:5px;padding:5px}
+button{padding:6px 10px}
+.step{margin:8px 0}
+.total{font-weight:bold;margin-top:10px}
+.delay-pos{color:red}
+.delay-neg{color:green}
+#map{height:560px;margin-top:16px;border:1px solid #ccc;border-radius:4px}
+#legend{margin-top:8px;font-size:12px;color:#333;line-height:2.2}
+#legend span{margin-right:12px;white-space:nowrap}
+#layer-controls{margin-top:10px;font-size:13px}
+#layer-controls label{margin-right:16px;cursor:pointer}
+.ac-wrap{display:inline-block;position:relative;vertical-align:top}
+.ac-drop{position:absolute;left:0;top:100%;background:#fff;border:1px solid #ccc;border-radius:4px;box-shadow:0 3px 8px rgba(0,0,0,.18);z-index:2000;max-height:280px;overflow-y:auto;min-width:280px;display:none}
+.ac-item{padding:6px 10px;cursor:pointer;font-size:13px;border-bottom:1px solid #eee;white-space:nowrap}
+.ac-item:last-child{border-bottom:none}
+.ac-item:hover,.ac-item.ac-active{background:#eef2ff}
+.ac-dot{display:inline-block;width:9px;height:9px;border-radius:50%;margin-right:6px;vertical-align:middle;flex-shrink:0}
+.ac-id{color:#888;font-size:11px;margin-left:6px}
+</style>
+</head>
+<body>
+
+<h1>MTA Route Planner</h1>
+
+Start:
+<div class="ac-wrap">
+  <input id="start" value="L20S" autocomplete="off" placeholder="Name or ID (e.g. L20S)">
+  <div class="ac-drop" id="ac-start"></div>
+</div><br>
+End:
+<div class="ac-wrap">
+  <input id="end" value="L26S" autocomplete="off" placeholder="Name or ID (e.g. L26S)">
+  <div class="ac-drop" id="ac-end"></div>
+</div><br>
+
+<button onclick="findRoute()">Find Route</button>
+
+<h2>Result</h2>
+<div id="result-path"></div>
+
+<div id="layer-controls">
+  <b>Map layers:</b>
+  <label><input type="checkbox" id="chk-network" checked onchange="toggleLayer('network')"> Subway lines</label>
+  <label><input type="checkbox" id="chk-transfer" checked onchange="toggleLayer('transfer')"> Transfer edges</label>
+  <label><input type="checkbox" id="chk-heat" checked onchange="toggleLayer('heat')"> Delay heatmap</label>
+  <label><input type="checkbox" id="chk-route" checked onchange="toggleLayer('route')"> Route</label>
+</div>
+
+<div id="map"></div>
+<div id="legend">
+  <b>Network lines:</b>
+  <span style="color:#0039A6">── A/C/E</span>
+  <span style="color:#FF6319">── B/D/F/M</span>
+  <span style="color:#6CBE45">── G</span>
+  <span style="color:#EE352E">── 1/2/3</span>
+  <span style="color:#00933C">── 4/5/6</span>
+  <span style="color:#B933AD">── 7</span>
+  <span style="background:#FCCC0A;color:#333;padding:0 3px">── N/Q/R/W</span>
+  <span style="color:#A7A9AC">── L</span>
+  <span style="color:#996633">── J/Z</span>
+  <span style="color:#808183">── S/SI</span>
+  <span style="color:#9B59B6">- ‐ transfer edges</span>
+  &nbsp;&nbsp;
+  <b>Route:</b>
+  <span style="color:#E91E8C">── train segment</span>
+  <span style="color:#F39C12">── transfer step</span>
+  &nbsp;&nbsp;
+  <b>Delay heatmap:</b>
+  <span style="color:#27ae60">&#9679; on time / early</span>
+  <span style="color:#f1c40f">&#9679; &lt;1 min</span>
+  <span style="color:#e67e22">&#9679; 1–3 min</span>
+  <span style="color:#e74c3c">&#9679; &gt;3 min</span>
+</div>
+<div id="result-detail"></div>
+
+<script>
+
+let graph={}
+let realtimeMap={}
+let baseTimeMap={}
+let transferMap={}
+let stationGroups={}
+let stopsMap={}
+let searchIndex=[]   // {id, name} for all S-suffix stops — used for autocomplete
+let dataReady=false
+
+// Saved for map drawing
+let baseEdgesAll=[]
+let transferPairs=[]
+
+let map=null
+let networkLayer=null
+let transferEdgeLayer=null
+let heatLayer=null
+let routeLayer=null
+
+const TRANSFER_PENALTY=300
+
+// Official MTA line colors keyed by stop_id first character
+const LINE_COLORS={
+'A':'#0039A6','C':'#0039A6','E':'#0039A6',
+'B':'#FF6319','D':'#FF6319','F':'#FF6319','M':'#FF6319',
+'G':'#6CBE45',
+'J':'#996633','Z':'#996633',
+'L':'#A7A9AC',
+'N':'#FCCC0A','Q':'#FCCC0A','R':'#FCCC0A','W':'#FCCC0A',
+'1':'#EE352E','2':'#EE352E','3':'#EE352E',
+'4':'#00933C','5':'#00933C','6':'#00933C',
+'7':'#B933AD',
+'H':'#0039A6',        // Rockaway shuttle (A-train branch)
+'S':'#808183','9':'#808183'
+}
+
+function lineColor(stopId){
+return LINE_COLORS[(stopId||"").charAt(0).toUpperCase()]||'#888888'
+}
+
+function normalize(s){
+return s.replace(/N|S/g,"")
+}
+
+function stateId(station,trip,delay){
+return station+"|"+(trip||"")+"|"+delay
+}
+
+function parseState(id){
+let p=id.split("|")
+return {station:p[0],trip:p[1],delay:Number(p[2])}
+}
+
+function parseJsonLines(text){
+let t=text.trim()
+if(!t) return []
+if(t.startsWith("[")) return JSON.parse(t)
+return t.split("\n").filter(x=>x.trim()).map(x=>JSON.parse(x))
+}
+
+async function fetchText(paths){
+for(let p of paths){
+try{
+const ctrl=new AbortController()
+const tid=setTimeout(()=>ctrl.abort(),1000)
+let r=await fetch(p,{signal:ctrl.signal})
+clearTimeout(tid)
+if(r.ok) return await r.text()
+}catch(e){}
+}
+return ""
+}
+
+function addEdge(a,b){
+if(!graph[a]) graph[a]=[]
+if(!graph[a].includes(b)) graph[a].push(b)
+
+let na=normalize(a)
+let nb=normalize(b)
+
+if(!stationGroups[na]) stationGroups[na]=new Set()
+if(!stationGroups[nb]) stationGroups[nb]=new Set()
+
+stationGroups[na].add(a)
+stationGroups[nb].add(b)
+}
+
+function delayColor(d){
+if(d<=0) return "#27ae60"
+if(d<=60) return "#f1c40f"
+if(d<=180) return "#e67e22"
+return "#e74c3c"
+}
+
+// ─── Station autocomplete ────────────────────────────────────────────────────
+
+function pickStation(inputId, id){
+let inp=document.getElementById(inputId)
+inp.value=id
+document.getElementById("ac-"+inputId).style.display="none"
+inp.focus()
+}
+
+function setupAutocomplete(inputId){
+let inp=document.getElementById(inputId)
+let drop=document.getElementById("ac-"+inputId)
+let activeIdx=-1
+
+function render(items){
+if(!items.length){drop.style.display="none";return}
+drop.innerHTML=items.map(it=>{
+let col=lineColor(it.id)
+return `<div class="ac-item" data-id="${it.id}" onmousedown="pickStation('${inputId}','${it.id}')">`+
+`<span class="ac-dot" style="background:${col}"></span>${it.name}<span class="ac-id">${it.id}</span></div>`
+}).join("")
+drop.style.display="block"
+activeIdx=-1
+}
+
+inp.addEventListener("input",function(){
+let q=this.value.trim().toLowerCase()
+if(!q||!searchIndex.length){drop.style.display="none";return}
+// Exact id prefix first, then name matches
+let byId=searchIndex.filter(it=>it.id.toLowerCase().startsWith(q))
+let byName=searchIndex.filter(it=>!it.id.toLowerCase().startsWith(q)&&it.name.toLowerCase().includes(q))
+render([...byId,...byName].slice(0,8))
+})
+
+inp.addEventListener("keydown",function(e){
+let items=drop.querySelectorAll(".ac-item")
+if(!items.length) return
+if(e.key==="ArrowDown"){
+activeIdx=Math.min(activeIdx+1,items.length-1)
+items.forEach((el,i)=>el.classList.toggle("ac-active",i===activeIdx))
+e.preventDefault()
+}else if(e.key==="ArrowUp"){
+activeIdx=Math.max(activeIdx-1,0)
+items.forEach((el,i)=>el.classList.toggle("ac-active",i===activeIdx))
+e.preventDefault()
+}else if(e.key==="Enter"&&activeIdx>=0){
+pickStation(inputId,items[activeIdx].dataset.id)
+e.preventDefault()
+}else if(e.key==="Escape"){
+drop.style.display="none"
+activeIdx=-1
+}
+})
+
+inp.addEventListener("blur",function(){
+setTimeout(()=>{drop.style.display="none";activeIdx=-1},180)
+})
+}
+
+// ─── Map layer management ───────────────────────────────────────────────────
+
+function toggleLayer(name){
+if(!map) return
+const layers={network:networkLayer,transfer:transferEdgeLayer,heat:heatLayer,route:routeLayer}
+let layer=layers[name]
+if(!layer) return
+let chk=document.getElementById("chk-"+name)
+if(chk&&chk.checked) layer.addTo(map)
+else map.removeLayer(layer)
+}
+
+function initMap(stationDelays){
+
+map=L.map("map").setView([40.72,-73.99],11)
+
+L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png",{
+attribution:'&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>',
+maxZoom:19
+}).addTo(map)
+
+// Layer 1 — subway network edges (colored by MTA line)
+networkLayer=L.layerGroup()
+for(let e of baseEdgesAll){
+let fs=stopsMap[e.from],ts=stopsMap[e.to]
+if(!fs||!ts) continue
+L.polyline([[fs.lat,fs.lon],[ts.lat,ts.lon]],{
+color:lineColor(e.from),
+weight:2,
+opacity:0.45
+}).addTo(networkLayer)
+}
+networkLayer.addTo(map)
+
+// Layer 2 — transfer edges (dashed purple; skip same-station self-loops)
+transferEdgeLayer=L.layerGroup()
+for(let tp of transferPairs){
+if(tp.from===tp.to) continue
+let fs=stopsMap[tp.from],ts=stopsMap[tp.to]
+if(!fs||!ts) continue
+L.polyline([[fs.lat,fs.lon],[ts.lat,ts.lon]],{
+color:"#9B59B6",
+weight:2,
+opacity:0.6,
+dashArray:"4,7"
+}).bindPopup("Transfer: "+tp.from+" ↔ "+tp.to).addTo(transferEdgeLayer)
+}
+transferEdgeLayer.addTo(map)
+
+// Layer 3 — delay heatmap station dots (green → red)
+heatLayer=L.layerGroup()
+for(let stopId in stationDelays){
+let stop=stopsMap[stopId]
+if(!stop) continue
+let d=stationDelays[stopId]
+let color=delayColor(d)
+L.circleMarker([stop.lat,stop.lon],{
+radius:5,
+color:color,
+fillColor:color,
+fillOpacity:0.85,
+weight:1
+}).bindPopup("<b>"+stop.name+"</b><br>"+stopId+"<br>Max delay: "+d+"s").addTo(heatLayer)
+}
+heatLayer.addTo(map)
+}
+
+function renderRoute(steps){
+if(!map) return
+
+if(routeLayer){
+map.removeLayer(routeLayer)
+routeLayer=null
+}
+
+routeLayer=L.layerGroup()
+let bounds=[]
+
+for(let i=0;i<steps.length;i++){
+let s=steps[i]
+let from=stopsMap[s.from]
+let to=stopsMap[s.to]
+if(!from||!to) continue
+
+// Hot-pink for train segments; amber for in-route transfer steps
+let color=s.source==="transfer"?"#F39C12":"#E91E8C"
+
+L.polyline([[from.lat,from.lon],[to.lat,to.lon]],{
+color:color,
+weight:6,
+opacity:0.95
+}).bindPopup(
+"<b>"+s.from+" → "+s.to+"</b><br>"+
+"Source: "+s.source+"<br>"+
+"Edge status: "+s.edgeStatus+"<br>"+
+"Delay: "+s.rawDelay+"s  Travel: "+s.train+"s"
+).addTo(routeLayer)
+
+bounds.push([from.lat,from.lon])
+if(i===steps.length-1) bounds.push([to.lat,to.lon])
+}
+
+// Start marker (green) and end marker (red)
+let first=stopsMap[steps[0].from]
+let last=stopsMap[steps[steps.length-1].to]
+
+if(first){
+L.circleMarker([first.lat,first.lon],{
+radius:9,color:"#155724",fillColor:"#28a745",fillOpacity:1,weight:2
+}).bindPopup("<b>Start:</b> "+steps[0].from).addTo(routeLayer)
+}
+if(last){
+L.circleMarker([last.lat,last.lon],{
+radius:9,color:"#721c24",fillColor:"#dc3545",fillOpacity:1,weight:2
+}).bindPopup("<b>End:</b> "+steps[steps.length-1].to).addTo(routeLayer)
+}
+
+routeLayer.addTo(map)
+
+// Keep route checkbox in sync
+let chk=document.getElementById("chk-route")
+if(chk) chk.checked=true
+
+if(bounds.length>0) map.fitBounds(L.latLngBounds(bounds).pad(0.3))
+}
+
+// ─── Data loading ────────────────────────────────────────────────────────────
+
+async function loadData(){
+
+let baseEdgesText=await fetchText(["../data/static/base_edges.json"])
+let baseEdges=baseEdgesText?JSON.parse(baseEdgesText):[]
+baseEdgesAll=baseEdges   // save for network layer
+
+for(let e of baseEdges){
+addEdge(e.from,e.to)
+}
+
+let baseTimeText=await fetchText(["../data/static/base_edges_time.json"])
+let baseTime=baseTimeText?JSON.parse(baseTimeText):[]
+
+for(let e of baseTime){
+let key=e.from+"_"+e.to
+baseTimeMap[key]=e.travel_time
+addEdge(e.from,e.to)
+}
+
+let realtimeText=await fetchText(["../data/output/edges_output.json"])
+let realtime=parseJsonLines(realtimeText)
+
+for(let e of realtime){
+if(e.message) continue
+
+let key=e.from+"_"+e.to
+if(!realtimeMap[key]) realtimeMap[key]=[]
+
+realtimeMap[key].push(e)
+addEdge(e.from,e.to)
+}
+
+let ttext=await fetchText(["../data/gtfs_static/transfers.txt"])
+let tlines=ttext.trim().split("\n")
+
+for(let i=1;i<tlines.length;i++){
+let p=tlines[i].split(",")
+if(p.length<2) continue
+let key=p[0]+"_"+p[1]
+transferMap[key]=parseInt(p[3])
+transferPairs.push({from:p[0],to:p[1]})  // save for transfer edge layer
+}
+
+for(let key in transferMap){
+let p=key.split("_")
+let fromList=stationGroups[p[0]]
+let toList=stationGroups[p[1]]
+
+if(fromList&&toList){
+for(let a of fromList){
+for(let b of toList){
+addEdge(a,b)
+}
+}
+}
+}
+
+// Parse stops.txt for map coordinates (includes parent stations + directional stops)
+let stopsText=await fetchText(["../data/gtfs_static/stops.txt"])
+let stopsLines=stopsText.trim().split("\n")
+
+for(let i=1;i<stopsLines.length;i++){
+let line=stopsLines[i].trim()
+if(!line) continue
+let p=line.split(",")
+if(p.length<4) continue
+let lat=parseFloat(p[2])
+let lon=parseFloat(p[3])
+if(!isNaN(lat)&&!isNaN(lon)){
+stopsMap[p[0]]={name:p[1],lat:lat,lon:lon}
+}
+// Index S-suffix stops for autocomplete (one entry per directional stop)
+if(p[0].endsWith("S")){
+searchIndex.push({id:p[0],name:p[1]})
+}
+}
+searchIndex.sort((a,b)=>a.name.localeCompare(b.name))
+
+// Compute max delay per station for heatmap
+let stationDelays={}
+for(let key in realtimeMap){
+for(let e of realtimeMap[key]){
+if(stationDelays[e.from]===undefined||e.delay>stationDelays[e.from]){
+stationDelays[e.from]=e.delay
+}
+}
+}
+
+dataReady=true
+
+setupAutocomplete("start")
+setupAutocomplete("end")
+initMap(stationDelays)
+}
+
+loadData()
+
+// ─── Routing ─────────────────────────────────────────────────────────────────
+
+function getTrainCandidates(cur,to){
+
+let key=cur.station+"_"+to
+let candidates=[]
+
+if(realtimeMap[key]){
+let list=realtimeMap[key]
+
+if(cur.trip){
+for(let r of list){
+if(r.trip_id===cur.trip){
+let train=r.travel_time
+if(train<0 && baseTimeMap[key]) train=baseTimeMap[key]
+if(train>=0){
+candidates.push({
+type:"train",
+trip:r.trip_id,
+train:train,
+rawDelay:r.delay,
+wait:0,
+source:"realtime",
+edgeStatus:r.edge_status,
+eta:r.eta_to_from
+})
+}
+}
+}
+}else{
+for(let r of list){
+let eta=r.eta_to_from
+let usableEta=eta===null||eta===undefined?0:eta
+
+if(usableEta>=0){
+let train=r.travel_time
+if(train<0 && baseTimeMap[key]) train=baseTimeMap[key]
+
+if(train>=0){
+candidates.push({
+type:"train",
+trip:r.trip_id,
+train:train,
+rawDelay:r.delay,
+wait:usableEta,
+source:"realtime",
+edgeStatus:r.edge_status,
+eta:usableEta
+})
+}
+}
+}
+}
+}
+
+if(candidates.length>0){
+return candidates
+}
+
+if(baseTimeMap[key]&&!cur.trip){
+return [{
+type:"train",
+trip:"",
+train:baseTimeMap[key],
+rawDelay:0,
+wait:0,
+source:"base_missing_realtime",
+edgeStatus:"static",
+eta:null
+}]
+}
+
+return []
+}
+
+function findRoute(){
+
+let start=document.getElementById("start").value.trim()
+let end=document.getElementById("end").value.trim()
+let resultPath=document.getElementById("result-path")
+let resultDetail=document.getElementById("result-detail")
+
+if(!dataReady){
+resultPath.innerHTML="Data is still loading, please wait a moment and try again."
+resultDetail.innerHTML=""
+return
+}
+
+if(!graph[start]){
+resultPath.innerHTML="Start station not found: "+start
+resultDetail.innerHTML=""
+return
+}
+
+let startState=stateId(start,"",0)
+let dist={}
+let prev={}
+let visited={}
+
+dist[startState]=0
+
+let finalState=null
+
+while(true){
+
+let current=null
+let best=Infinity
+
+for(let id in dist){
+if(!visited[id]&&dist[id]<best){
+best=dist[id]
+current=id
+}
+}
+
+if(current===null) break
+
+let cur=parseState(current)
+
+if(cur.station===end){
+finalState=current
+break
+}
+
+visited[current]=true
+
+for(let to of (graph[cur.station]||[])){
+
+let tKey=normalize(cur.station)+"_"+normalize(to)
+let candidates=getTrainCandidates(cur,to)
+
+let transferTime=0
+
+if(transferMap[tKey]!==undefined){
+transferTime=transferMap[tKey]
+}else if(normalize(cur.station)===normalize(to)){
+transferTime=120
+}
+
+if(transferTime>0){
+candidates.push({
+type:"transfer",
+trip:"",
+train:0,
+rawDelay:0,
+wait:0,
+transfer:transferTime,
+source:"transfer",
+edgeStatus:"transfer",
+eta:null
+})
+}
+
+for(let c of candidates){
+
+let transfer=c.transfer||0
+let addedDelay=0
+let nextTrip=c.trip
+let nextDelay=c.rawDelay
+
+if(c.type==="train"){
+if(cur.trip&&cur.trip===c.trip){
+addedDelay=Math.max(c.rawDelay-cur.delay,0)
+}else{
+addedDelay=Math.max(c.rawDelay,0)
+}
+}else{
+nextTrip=""
+nextDelay=0
+}
+
+let penalty=transfer>0?TRANSFER_PENALTY:0
+let cost=c.wait+c.train+addedDelay+transfer+penalty
+let nextState=stateId(to,nextTrip,nextDelay)
+let alt=dist[current]+cost
+
+if(dist[nextState]===undefined||alt<dist[nextState]){
+dist[nextState]=alt
+prev[nextState]={
+fromState:current,
+from:cur.station,
+to:to,
+trip:c.trip,
+train:c.train,
+wait:c.wait,
+rawDelay:c.rawDelay,
+addedDelay:addedDelay,
+transfer:transfer,
+source:c.source,
+edgeStatus:c.edgeStatus
+}
+}
+}
+}
+}
+
+if(finalState===null){
+resultPath.innerHTML="No route found between "+start+" and "+end
+resultDetail.innerHTML=""
+return
+}
+
+let steps=[]
+let cur=finalState
+
+while(prev[cur]){
+steps.unshift(prev[cur])
+cur=prev[cur].fromState
+}
+
+let path=[steps[0].from]
+
+for(let s of steps){
+path.push(s.to)
+}
+
+let html=""
+let total=0
+let totalDelay=0
+
+for(let s of steps){
+
+let delayClass=""
+if(s.rawDelay>0) delayClass="delay-pos"
+if(s.rawDelay<0) delayClass="delay-neg"
+
+html+=`
+<div class="step">
+${s.from} → ${s.to}<br>
+Trip ID: ${s.trip || "none"}<br>
+Source: ${s.source}<br>
+Edge status: ${s.edgeStatus}<br>
+Wait: ${s.wait}s<br>
+Train: ${s.train}s<br>
+Current delay: <span class="${delayClass}">${s.rawDelay}s</span><br>
+Added delay: ${s.addedDelay}s<br>
+Transfer: ${s.transfer}s<br>
+= ${s.wait} + ${s.train} + ${s.addedDelay} + ${s.transfer} = <b>${s.wait+s.train+s.addedDelay+s.transfer}s</b>
+</div>
+`
+
+total+=s.wait+s.train+s.addedDelay+s.transfer
+totalDelay+=s.addedDelay
+}
+
+resultPath.innerHTML="<b>Path:</b><br>"+path.join(" → ")
+
+resultDetail.innerHTML=
+html+
+"<div class='total'>Total Delay Added: "+totalDelay+" seconds</div>"+
+"<div class='total'>Total Time: "+total+" seconds</div>"
+
+renderRoute(steps)
+}
+
+</script>
+
+</body>
+</html>

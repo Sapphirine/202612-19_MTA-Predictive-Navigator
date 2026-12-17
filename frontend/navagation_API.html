@@ -1,0 +1,445 @@
+<!DOCTYPE html>
+<html>
+<head>
+<title>MTA Route Planner</title>
+<style>
+body{font-family:Arial;padding:20px}
+input{margin:5px;padding:5px}
+button{padding:6px 10px}
+.step{margin:8px 0}
+.total{font-weight:bold;margin-top:10px}
+.delay-pos{color:red}
+.delay-neg{color:green}
+#status{display:inline-block;margin:10px 0 14px;padding:4px 14px;border-radius:12px;font-size:12px;font-weight:bold}
+.s-loading{background:#e2e3e5;color:#555}
+.s-ok{background:#d4edda;color:#155724}
+.s-fallback{background:#fff3cd;color:#856404}
+</style>
+</head>
+<body>
+
+<h1>MTA Route Planner</h1>
+
+Start: <input id="start" value="L20S"><br>
+End: <input id="end" value="L26S"><br>
+
+<button onclick="findRoute()">Find Route</button>
+<div id="status" class="s-loading">Loading data…</div>
+
+<h2>Result</h2>
+<div id="result"></div>
+
+<script>
+
+// Derive the gateway URL from the current page's host so the same file works
+// on localhost, a cloud VM, or a forwarded port without editing.
+// Override with ?gateway=http://host:port if auto-detection is wrong.
+function detectGateway(){
+let q=new URLSearchParams(window.location.search).get("gateway")
+if(q) return q.replace(/\/$/,"")
+if(window.location.protocol==="file:") return "http://localhost:8000"
+return window.location.protocol+"//"+window.location.hostname+":8000"
+}
+const GW=detectGateway()
+
+let graph={}
+let realtimeMap={}
+let baseTimeMap={}
+let transferMap={}
+let stationGroups={}
+let dataReady=false
+let gatewayAvailable=null  // null=unknown, true=up, false=down
+
+const TRANSFER_PENALTY=300
+
+function normalize(s){
+return s.replace(/N|S/g,"")
+}
+
+function stateId(station,trip,delay){
+return station+"|"+(trip||"")+"|"+delay
+}
+
+function parseState(id){
+let p=id.split("|")
+return {station:p[0],trip:p[1],delay:Number(p[2])}
+}
+
+function parseJsonLines(text){
+let t=text.trim()
+if(!t) return []
+if(t.startsWith("[")) return JSON.parse(t)
+return t.split("\n").filter(x=>x.trim()).map(x=>JSON.parse(x))
+}
+
+// Fetches the first URL that responds OK.
+// Gateway URLs (starting with GW) are skipped automatically if the gateway
+// already failed on a previous call — avoids stacking up 1-second timeouts.
+async function fetchText(paths){
+for(let p of paths){
+if(p.startsWith(GW)&&gatewayAvailable===false) continue
+try{
+const ctrl=new AbortController()
+const tid=setTimeout(()=>ctrl.abort(),1000)
+let r=await fetch(p,{signal:ctrl.signal})
+clearTimeout(tid)
+if(r.ok){
+if(p.startsWith(GW)) gatewayAvailable=true
+return await r.text()
+}
+}catch(e){
+if(p.startsWith(GW)) gatewayAvailable=false
+}
+}
+return ""
+}
+
+function addEdge(a,b){
+if(!graph[a]) graph[a]=[]
+if(!graph[a].includes(b)) graph[a].push(b)
+
+let na=normalize(a)
+let nb=normalize(b)
+
+if(!stationGroups[na]) stationGroups[na]=new Set()
+if(!stationGroups[nb]) stationGroups[nb]=new Set()
+
+stationGroups[na].add(a)
+stationGroups[nb].add(b)
+}
+
+async function loadData(){
+
+document.getElementById("status").textContent="Probing gateway at "+GW+"…"
+
+// Realtime edges — gateway URL listed first; one timeout at most if gateway is down.
+// The result of this call sets gatewayAvailable for all subsequent fetches.
+let realtimeText=await fetchText([
+GW+"/edges",
+"../data/output/edges_output.json"
+])
+let realtime=parseJsonLines(realtimeText)
+
+for(let e of realtime){
+if(e.message) continue
+let key=e.from+"_"+e.to
+if(!realtimeMap[key]) realtimeMap[key]=[]
+realtimeMap[key].push(e)
+addEdge(e.from,e.to)
+}
+
+// Static files — try gateway first (already known up/down; no extra wait if down).
+let baseEdgesText=await fetchText([
+GW+"/data/static/base_edges.json",
+"../data/static/base_edges.json"
+])
+let baseEdges=baseEdgesText?JSON.parse(baseEdgesText):[]
+
+for(let e of baseEdges){
+addEdge(e.from,e.to)
+}
+
+let baseTimeText=await fetchText([
+GW+"/data/static/base_edges_time.json",
+"../data/static/base_edges_time.json"
+])
+let baseTime=baseTimeText?JSON.parse(baseTimeText):[]
+
+for(let e of baseTime){
+let key=e.from+"_"+e.to
+baseTimeMap[key]=e.travel_time
+addEdge(e.from,e.to)
+}
+
+let ttext=await fetchText([
+GW+"/data/gtfs_static/transfers.txt",
+"../data/gtfs_static/transfers.txt"
+])
+let tlines=ttext.trim().split("\n")
+
+for(let i=1;i<tlines.length;i++){
+let p=tlines[i].split(",")
+let key=p[0]+"_"+p[1]
+transferMap[key]=parseInt(p[3])
+}
+
+for(let key in transferMap){
+let p=key.split("_")
+let fromList=stationGroups[p[0]]
+let toList=stationGroups[p[1]]
+
+if(fromList&&toList){
+for(let a of fromList){
+for(let b of toList){
+addEdge(a,b)
+}
+}
+}
+}
+
+dataReady=true
+
+let st=document.getElementById("status")
+if(gatewayAvailable){
+st.className="s-ok"
+st.textContent="Live data — gateway connected ("+GW+")"
+}else{
+st.className="s-fallback"
+st.textContent="Gateway unavailable (tried "+GW+") — using cached local data"
+}
+
+}
+
+loadData()
+
+function getTrainCandidates(cur,to){
+
+let key=cur.station+"_"+to
+let candidates=[]
+
+if(realtimeMap[key]){
+let list=realtimeMap[key]
+
+if(cur.trip){
+for(let r of list){
+if(r.trip_id===cur.trip){
+let train=r.travel_time
+if(train<0 && baseTimeMap[key]) train=baseTimeMap[key]
+if(train>=0){
+candidates.push({
+type:"train",
+trip:r.trip_id,
+train:train,
+rawDelay:r.delay,
+wait:0,
+source:"realtime",
+edgeStatus:r.edge_status,
+eta:r.eta_to_from
+})
+}
+}
+}
+}else{
+for(let r of list){
+let eta=r.eta_to_from
+let usableEta=eta===null||eta===undefined?0:eta
+
+if(usableEta>=0){
+let train=r.travel_time
+if(train<0 && baseTimeMap[key]) train=baseTimeMap[key]
+
+if(train>=0){
+candidates.push({
+type:"train",
+trip:r.trip_id,
+train:train,
+rawDelay:r.delay,
+wait:usableEta,
+source:"realtime",
+edgeStatus:r.edge_status,
+eta:usableEta
+})
+}
+}
+}
+}
+}
+
+if(candidates.length>0){
+return candidates
+}
+
+if(baseTimeMap[key]&&!cur.trip){
+return [{
+type:"train",
+trip:"",
+train:baseTimeMap[key],
+rawDelay:0,
+wait:0,
+source:"base_missing_realtime",
+edgeStatus:"static",
+eta:null
+}]
+}
+
+return []
+}
+
+function findRoute(){
+
+let start=document.getElementById("start").value.trim()
+let end=document.getElementById("end").value.trim()
+let result=document.getElementById("result")
+
+if(!dataReady){
+result.innerHTML="Data is still loading, please wait a moment and try again."
+return
+}
+
+if(!graph[start]){
+result.innerHTML="Start not found"
+return
+}
+
+let startState=stateId(start,"",0)
+let dist={}
+let prev={}
+let visited={}
+
+dist[startState]=0
+
+let finalState=null
+
+while(true){
+
+let current=null
+let best=Infinity
+
+for(let id in dist){
+if(!visited[id]&&dist[id]<best){
+best=dist[id]
+current=id
+}
+}
+
+if(current===null) break
+
+let cur=parseState(current)
+
+if(cur.station===end){
+finalState=current
+break
+}
+
+visited[current]=true
+
+for(let to of (graph[cur.station]||[])){
+
+let tKey=normalize(cur.station)+"_"+normalize(to)
+let candidates=getTrainCandidates(cur,to)
+
+let transferTime=0
+
+if(transferMap[tKey]!==undefined){
+transferTime=transferMap[tKey]
+}else if(normalize(cur.station)===normalize(to)){
+transferTime=120
+}
+
+if(transferTime>0){
+candidates.push({
+type:"transfer",
+trip:"",
+train:0,
+rawDelay:0,
+wait:0,
+transfer:transferTime,
+source:"transfer",
+edgeStatus:"transfer",
+eta:null
+})
+}
+
+for(let c of candidates){
+
+let transfer=c.transfer||0
+let addedDelay=0
+let nextTrip=c.trip
+let nextDelay=c.rawDelay
+
+if(c.type==="train"){
+if(cur.trip&&cur.trip===c.trip){
+addedDelay=Math.max(c.rawDelay-cur.delay,0)
+}else{
+addedDelay=Math.max(c.rawDelay,0)
+}
+}else{
+nextTrip=""
+nextDelay=0
+}
+
+let penalty=transfer>0?TRANSFER_PENALTY:0
+let cost=c.wait+c.train+addedDelay+transfer+penalty
+let nextState=stateId(to,nextTrip,nextDelay)
+let alt=dist[current]+cost
+
+if(dist[nextState]===undefined||alt<dist[nextState]){
+dist[nextState]=alt
+prev[nextState]={
+fromState:current,
+from:cur.station,
+to:to,
+trip:c.trip,
+train:c.train,
+wait:c.wait,
+rawDelay:c.rawDelay,
+addedDelay:addedDelay,
+transfer:transfer,
+source:c.source,
+edgeStatus:c.edgeStatus
+}
+}
+}
+}
+}
+
+if(finalState===null){
+result.innerHTML="No route"
+return
+}
+
+let steps=[]
+let cur=finalState
+
+while(prev[cur]){
+steps.unshift(prev[cur])
+cur=prev[cur].fromState
+}
+
+let path=[steps[0].from]
+
+for(let s of steps){
+path.push(s.to)
+}
+
+let html=""
+let total=0
+let totalDelay=0
+
+for(let s of steps){
+
+let delayClass=""
+if(s.rawDelay>0) delayClass="delay-pos"
+if(s.rawDelay<0) delayClass="delay-neg"
+
+html+=`
+<div class="step">
+${s.from} → ${s.to}<br>
+Trip ID: ${s.trip || "none"}<br>
+Source: ${s.source}<br>
+Edge status: ${s.edgeStatus}<br>
+Wait: ${s.wait}s<br>
+Train: ${s.train}s<br>
+Current delay: <span class="${delayClass}">${s.rawDelay}s</span><br>
+Added delay: ${s.addedDelay}s<br>
+Transfer: ${s.transfer}s<br>
+= ${s.wait} + ${s.train} + ${s.addedDelay} + ${s.transfer} = <b>${s.wait+s.train+s.addedDelay+s.transfer}s</b>
+</div>
+`
+
+total+=s.wait+s.train+s.addedDelay+s.transfer
+totalDelay+=s.addedDelay
+}
+
+result.innerHTML=
+"<b>Path:</b><br>"+path.join(" → ")+"<br><br>"+
+html+
+"<div class='total'>Total Delay Added: "+totalDelay+" seconds</div>"+
+"<div class='total'>Total Time: "+total+" seconds</div>"
+
+}
+
+</script>
+
+</body>
+</html>
