@@ -1,0 +1,6 @@
+# PyFlink version MUST match the Flink cluster version in Dockerfile.flink FROM tag
+apache-flink==1.20.0
+redis==5.3.1
+requests==2.32.4
+gtfs-realtime-bindings==2.0.0
+async_timeout==4.0.3

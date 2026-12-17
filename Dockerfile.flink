@@ -1,0 +1,42 @@
+# PyFlink worker image — JobManager, TaskManagers, and job submitter all use this.
+# Base: official Flink image with Java 11. We layer Python 3 + PyFlink on top.
+#
+# Version pinning: PyFlink version MUST match the Flink cluster version.
+# If you change apache-flink below, update the FROM tag to match.
+FROM flink:1.20.0-scala_2.12-java11
+
+# Install Python 3.11 and build deps
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        python3.11 \
+        python3.11-dev \
+        python3-pip \
+        curl \
+    && ln -sf /usr/bin/python3.11 /usr/bin/python3 \
+    && ln -sf /usr/bin/python3 /usr/bin/python \
+    && rm -rf /var/lib/apt/lists/*
+
+# Download Flink Kafka connector JAR (version must be compatible with Flink 1.20)
+# The base image ships without optional connectors; they must be added explicitly.
+RUN curl -fL \
+    "https://repo1.maven.org/maven2/org/apache/flink/flink-connector-kafka/3.4.0-1.20/flink-connector-kafka-3.4.0-1.20.jar" \
+    -o /opt/flink/lib/flink-connector-kafka-3.4.0-1.20.jar && \
+    curl -fL \
+    "https://repo1.maven.org/maven2/org/apache/kafka/kafka-clients/3.4.0/kafka-clients-3.4.0.jar" \
+    -o /opt/flink/lib/kafka-clients-3.4.0.jar
+
+WORKDIR /app
+
+# Install PyFlink + runtime dependencies
+# apache-flink version here must match the FROM image version above.
+COPY requirements-flink.txt ./
+RUN pip3 install --no-cache-dir -r requirements-flink.txt
+
+# Copy application code and static data
+COPY src/ src/
+COPY data/static/base_edges.json ./
+COPY data/static/base_edges_time.json ./
+RUN mkdir -p data/gtfs_static
+COPY data/gtfs_static/transfers.txt data/gtfs_static/
+
+# Flink's Python process discovers pyflink via PYTHONPATH
+ENV PYTHONPATH=/app

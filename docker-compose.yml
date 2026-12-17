@@ -1,0 +1,247 @@
+version: "3.9"
+
+# ─────────────────────────────────────────────────────────────────────────────
+# MTA Predictive Navigator — Production Stack
+#
+# Services
+#   zookeeper          Kafka coordination
+#   kafka              Message broker (12 partitions on key topics)
+#   kafka-init         One-shot topic creator + base-graph seeder
+#   redis              Result cache (TTL = 300 s, LRU eviction)
+#   flink-jobmanager   Flink cluster coordinator (UI at :8081)
+#   flink-taskmanager  2× workers, 4 slots each = 8 Dijkstra threads (parallelism=8)
+#   flink-submit       Submits the PyFlink job after the cluster is ready
+#   gateway            FastAPI ingestion layer (:8000)
+# ─────────────────────────────────────────────────────────────────────────────
+
+networks:
+  mta-net:
+    driver: bridge
+
+volumes: {}
+
+services:
+
+  # ── Zookeeper ──────────────────────────────────────────────────────────── #
+  zookeeper:
+    image: confluentinc/cp-zookeeper:7.5.3
+    networks: [mta-net]
+    environment:
+      ZOOKEEPER_CLIENT_PORT: 2181
+      ZOOKEEPER_TICK_TIME: 2000
+      KAFKA_OPTS: "-Dzookeeper.4lw.commands.whitelist=*"
+    healthcheck:
+      test: ["CMD", "bash", "-c", "echo ruok | nc localhost 2181 | grep imok"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  # ── Kafka ─────────────────────────────────────────────────────────────── #
+  kafka:
+    image: confluentinc/cp-kafka:7.5.3
+    networks: [mta-net]
+    depends_on:
+      zookeeper:
+        condition: service_healthy
+    ports:
+      - "9092:9092"       # internal (container-to-container)
+      - "29092:29092"     # external (host → Kafka for local dev)
+    environment:
+      KAFKA_BROKER_ID: 1
+      KAFKA_ZOOKEEPER_CONNECT: zookeeper:2181
+      KAFKA_ADVERTISED_LISTENERS: >-
+        PLAINTEXT://kafka:9092,PLAINTEXT_HOST://localhost:29092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: >-
+        PLAINTEXT:PLAINTEXT,PLAINTEXT_HOST:PLAINTEXT
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"   # explicit creation only
+      KAFKA_LOG_RETENTION_HOURS: 2               # keep topics small
+      KAFKA_MESSAGE_MAX_BYTES: 10485760          # 10 MB max message
+    healthcheck:
+      test:
+        ["CMD", "kafka-broker-api-versions", "--bootstrap-server", "localhost:9092"]
+      interval: 10s
+      timeout: 10s
+      retries: 15
+
+  # ── Kafka topic init + base-graph seed ────────────────────────────────── #
+  kafka-init:
+    image: confluentinc/cp-kafka:7.5.3
+    networks: [mta-net]
+    depends_on:
+      kafka:
+        condition: service_healthy
+    volumes:
+      - ./data/static/base_edges.json:/data/base_edges.json:ro
+    # 12 partitions on user_queries → supports FLINK_PARALLELISM=12 and
+    # 12 gateway replicas without rebalancing.
+    # 4 partitions on mta_edges → broadcast source; partition count matters less.
+    entrypoint: ["/bin/bash", "-c"]
+    command:
+      - |
+        kafka-topics --bootstrap-server kafka:9092 \
+          --create --if-not-exists \
+          --topic user_queries --partitions 12 --replication-factor 1
+
+        kafka-topics --bootstrap-server kafka:9092 \
+          --create --if-not-exists \
+          --topic mta_edges --partitions 4 --replication-factor 1
+
+        kafka-topics --bootstrap-server kafka:9092 \
+          --create --if-not-exists \
+          --topic route_results --partitions 12 --replication-factor 1
+
+        echo "Topics created. Seeding base graph to mta_edges..."
+
+        # Publish each static edge as a JSON message so Flink's broadcast
+        # state is pre-populated before the first user query arrives.
+        python3 -c "
+        import json, subprocess
+        edges = json.load(open('/data/base_edges.json'))
+        msgs = '\n'.join(
+            json.dumps({'from': e['from'], 'to': e['to'], 'delay': 0, 'weight': 1})
+            for e in edges
+        ).encode()
+        subprocess.run(
+            ['kafka-console-producer', '--bootstrap-server', 'kafka:9092',
+             '--topic', 'mta_edges'],
+            input=msgs, check=True
+        )
+        print(f'Seeded {len(edges)} base edges.')
+        "
+        echo "kafka-init done."
+
+  # ── Redis ─────────────────────────────────────────────────────────────── #
+  redis:
+    image: redis:7.2-alpine
+    networks: [mta-net]
+    ports:
+      - "6379:6379"
+    # LRU eviction keeps memory bounded; results are short-lived (TTL=300 s)
+    command: >
+      redis-server
+      --maxmemory 512mb
+      --maxmemory-policy allkeys-lru
+      --save ""
+      --appendonly no
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  # ── Flink JobManager ──────────────────────────────────────────────────── #
+  flink-jobmanager:
+    build:
+      context: .
+      dockerfile: Dockerfile.flink
+    networks: [mta-net]
+    command: jobmanager
+    ports:
+      - "8081:8081"   # Flink Web UI
+    environment:
+      FLINK_PROPERTIES: |
+        jobmanager.rpc.address: flink-jobmanager
+        jobmanager.memory.process.size: 1024m
+        state.backend: filesystem
+        state.checkpoints.dir: file:///tmp/flink-checkpoints
+        execution.checkpointing.interval: 10000
+        rest.flamegraph.enabled: true
+      KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+      REDIS_URL: redis://redis:6379
+      BASE_EDGES_PATH: /app/base_edges.json
+    volumes: []
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8081/overview"]
+      interval: 10s
+      timeout: 5s
+      retries: 20
+
+  # ── Flink TaskManagers (2 replicas × 4 slots = 8 parallel Dijkstra ops) ─ #
+  flink-taskmanager:
+    build:
+      context: .
+      dockerfile: Dockerfile.flink
+    networks: [mta-net]
+    command: taskmanager
+    depends_on:
+      flink-jobmanager:
+        condition: service_healthy
+    environment:
+      FLINK_PROPERTIES: |
+        jobmanager.rpc.address: flink-jobmanager
+        taskmanager.numberOfTaskSlots: 4
+        taskmanager.memory.process.size: 4096m
+        taskmanager.memory.jvm-overhead.max: 512m
+      KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+      REDIS_URL: redis://redis:6379
+      BASE_EDGES_PATH: /app/base_edges.json
+      FLINK_PARALLELISM: "8"
+    volumes: []
+    deploy:
+      replicas: 2
+      resources:
+        limits:
+          memory: 4.5G
+
+  # ── Flink job submitter (runs once after cluster is healthy) ──────────── #
+  flink-submit:
+    build:
+      context: .
+      dockerfile: Dockerfile.flink
+    networks: [mta-net]
+    depends_on:
+      flink-jobmanager:
+        condition: service_healthy
+      kafka-init:
+        condition: service_completed_successfully
+    entrypoint: ["/bin/bash", "-c"]
+    command:
+      - |
+        echo "Submitting PyFlink routing job..."
+        flink run \
+          --jobmanager flink-jobmanager:8081 \
+          --python /app/src/flink/routing_job.py \
+          --pyFiles /app/src \
+          -D parallelism.default=${FLINK_PARALLELISM:-8}
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+      REDIS_URL: redis://redis:6379
+      BASE_EDGES_PATH: /app/base_edges.json
+      FLINK_PARALLELISM: "8"
+
+  # ── FastAPI Ingestion Gateway ─────────────────────────────────────────── #
+  gateway:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    networks: [mta-net]
+    depends_on:
+      kafka:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      kafka-init:
+        condition: service_completed_successfully
+    ports:
+      - "8000:8000"
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+      REDIS_URL: redis://redis:6379
+    # 8 worker processes matching vCPU count; each opens its own aiokafka producer
+    command: >
+      uvicorn src.api.gateway:app
+      --host 0.0.0.0
+      --port 8000
+      --workers 8
+      --loop uvloop
+      --http httptools
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
+      interval: 10s
+      retries: 5
+    deploy:
+      resources:
+        limits:
+          memory: 1G

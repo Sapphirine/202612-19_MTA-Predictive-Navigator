@@ -1,0 +1,45 @@
+[project]
+name = "mta-predictive-navigator"
+version = "0.1.0"
+requires-python = ">=3.11"
+# Base dependencies are empty — install only what each component needs
+# via dependency groups (see below).
+dependencies = []
+
+# --------------------------------------------------------------------------- #
+# Dependency groups — install with:
+#   uv sync --group <name>       # one component
+#   uv sync --all-groups         # everything
+# --------------------------------------------------------------------------- #
+
+[dependency-groups]
+
+# FastAPI ingestion gateway (src/api/gateway.py)
+gateway = [
+    "fastapi>=0.115",
+    "uvicorn[standard]>=0.32",
+    "aiokafka>=0.11",
+    "redis[asyncio]>=5.3",
+    "pydantic>=2.9",
+]
+
+# MTA feed poller + ML blender (src/flink/stream_processor.py)
+stream = [
+    "apache-flink>=1.20",        # PyFlink — must match Flink cluster version in Dockerfile.flink
+    "redis>=5.3",
+    "requests>=2.32",
+    "gtfs-realtime-bindings>=1.0",
+    "async-timeout>=4.0",
+    "scikit-learn>=1.3",
+    "pandas>=2.0",
+    "numpy>=1.24",
+    "python-dotenv>=1.0",
+    "kafka-python>=2.0",         # Kafka producer — publishes blended edges to mta_edges topic
+]
+
+# Stress test + plotting (src/test/)
+dev = [
+    "aiohttp>=3.10",
+    "numpy>=1.24",
+    "matplotlib>=3.8",
+]
